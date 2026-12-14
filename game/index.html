@@ -1,0 +1,695 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Emberwatch: Cinder Pass</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #17120e; }
+  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+</style>
+</head>
+<body>
+<canvas id="game" width="1280" height="800" aria-label="Emberwatch: Cinder Pass, a turn-based tactics game. Click a glowing tile to move the active unit, then click a highlighted enemy to attack."></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script type="module">
+// Emberwatch: Cinder Pass — an original turn-based tactics game in one file.
+// Five Emberwatch wardens hold a volcanic pass against the Cinder Horde on a
+// 10x8 grid. Units act in initiative order (fastest first, shown in the strip
+// up top), move over ash, scrub, basalt and around obsidian and lava vents,
+// and trade attacks with counterattacks until one side is wiped out.
+
+// ---------- board geometry ----------
+const COLS = 10;
+const ROWS = 8;
+const CELL = 72;
+const OX = 24;          // board left edge, px
+const OY = 124;         // board top edge, px
+const PANEL_X = 768;    // side panel left edge, px
+
+// ---------- terrain ----------
+// '.' ash plain · 's' cinder scrub (cover) · 'b' basalt rise (high ground)
+// 'o' obsidian shard (blocks) · 'v' lava vent (blocks, burns neighbours)
+const MAP = [
+  '..........',
+  '.s...bb.s.',
+  '.s.oo...v.',
+  '....o.....',
+  '..b....oo.',
+  '.v....s...',
+  '.s..bb..s.',
+  '..........',
+];
+const TERRAIN = {
+  '.': { name: 'Ash Plain', move: 1, def: 0, atk: 0, solid: false },
+  's': { name: 'Cinder Scrub', move: 1, def: 2, atk: 0, solid: false },
+  'b': { name: 'Basalt Rise', move: 2, def: 1, atk: 2, solid: false },
+  'o': { name: 'Obsidian Shard', move: Infinity, def: 0, atk: 0, solid: true },
+  'v': { name: 'Lava Vent', move: Infinity, def: 0, atk: 0, solid: true },
+};
+const DIRS = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+
+function terrainAt(x, y) { return TERRAIN[MAP[y][x]]; }
+function tileKey(x, y) { return y * COLS + x; }
+function inBoard(x, y) { return x >= 0 && y >= 0 && x < COLS && y < ROWS; }
+function manhattan(ax, ay, bx, by) { return Math.abs(ax - bx) + Math.abs(ay - by); }
+
+// ---------- seeded random (AI tie-breaks only; damage is exact) ----------
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function next() {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// ---------- unit roster ----------
+// side 'watch' (player, gold) vs side 'horde' (enemy, crimson).
+function roster() {
+  return [
+    { id: 'warden', side: 'watch', name: 'Sella', cls: 'Warden', mono: 'Wa', x: 1, y: 3, hp: 26, maxHp: 26, mov: 4, rngMin: 1, rngMax: 1, atk: 9, def: 3, spd: 6, ability: 'Second Wind', abilityNote: 'Heal self 8 HP. Once per battle, free.' },
+    { id: 'lancer', side: 'watch', name: 'Odo', cls: 'Lancer', mono: 'La', x: 1, y: 5, hp: 22, maxHp: 22, mov: 5, rngMin: 1, rngMax: 1, atk: 10, def: 2, spd: 8, ability: 'Skewer', abilityNote: 'Next attack +3 ATK, ignores cover.' },
+    { id: 'arbalist', side: 'watch', name: 'Pell', cls: 'Arbalist', mono: 'Ar', x: 0, y: 2, hp: 18, maxHp: 18, mov: 4, rngMin: 2, rngMax: 3, atk: 8, def: 1, spd: 7, ability: 'Aimed Shot', abilityNote: 'Next attack +4 ATK.' },
+    { id: 'pyro', side: 'watch', name: 'Vess', cls: 'Pyromancer', mono: 'Py', x: 0, y: 4, hp: 16, maxHp: 16, mov: 4, rngMin: 2, rngMax: 2, atk: 7, def: 1, spd: 5, ability: 'Cinder Burst', abilityNote: 'Blast a tile within 2: all units next to it take 5. Cooldown 3.' },
+    { id: 'cleric', side: 'watch', name: 'Mira', cls: 'Cleric', mono: 'Cl', x: 1, y: 4, hp: 18, maxHp: 18, mov: 4, rngMin: 1, rngMax: 2, atk: 4, def: 2, spd: 4, ability: 'Radiant Mend', abilityNote: 'Heal every ally within 2 tiles by 6. Cooldown 3. Her normal action can also heal one ally by 10.' },
+    { id: 'imp1', side: 'horde', name: 'Ash Imp', cls: 'Imp', mono: 'Im', x: 8, y: 1, hp: 12, maxHp: 12, mov: 5, rngMin: 1, rngMax: 1, atk: 6, def: 1, spd: 9 },
+    { id: 'imp2', side: 'horde', name: 'Ash Imp', cls: 'Imp', mono: 'Im', x: 9, y: 3, hp: 12, maxHp: 12, mov: 5, rngMin: 1, rngMax: 1, atk: 6, def: 1, spd: 9 },
+    { id: 'spitter', side: 'horde', name: 'Cinder Spitter', cls: 'Spitter', mono: 'Sp', x: 8, y: 6, hp: 14, maxHp: 14, mov: 4, rngMin: 2, rngMax: 3, atk: 7, def: 1, spd: 6 },
+    { id: 'hexer', side: 'horde', name: 'Hexer', cls: 'Hexer', mono: 'Hx', x: 9, y: 5, hp: 15, maxHp: 15, mov: 4, rngMin: 2, rngMax: 2, atk: 8, def: 1, spd: 5 },
+    { id: 'warlord', side: 'horde', name: 'Gorath', cls: 'Warlord', mono: 'Go', x: 9, y: 4, hp: 34, maxHp: 34, mov: 4, rngMin: 1, rngMax: 1, atk: 12, def: 4, spd: 5 },
+    { id: 'brute', side: 'horde', name: 'Magma Brute', cls: 'Brute', mono: 'Br', x: 8, y: 4, hp: 30, maxHp: 30, mov: 3, rngMin: 1, rngMax: 1, atk: 11, def: 4, spd: 3 },
+  ];
+}
+</script>
+</body>
+</html>
+
+// ---------- game state ----------
+const params = new URLSearchParams(location.search);
+const rng = mulberry32(Number(params.get('seed') ?? 1) || 1);
+
+const state = {
+  screen: 'title',           // title | battle | victory | defeat
+  units: roster(),
+  round: 1,
+  order: [],                 // initiative order for this round (unit refs)
+  turnIdx: 0,
+  phase: 'move',             // move | act | busy | over
+  reach: new Map(),          // tileKey -> {cost, prev} for the active unit
+  moved: false,
+  buff: 0,                   // pending ATK bonus for the active unit's attack
+  buffIgnoresCover: false,
+  buffUsed: false,
+  abilityCd: {},             // unitId -> rounds remaining
+  windUsed: false,           // warden's once-per-battle heal
+  hover: null,               // {x, y} tile under the pointer
+  cursor: { x: 1, y: 3 },    // keyboard cursor tile
+  floats: [],                // floating combat text {x, y, text, color, until}
+  log: [],
+  startedAt: performance.now(),
+};
+
+function alive(unit) { return unit.hp > 0; }
+function activeUnit() { return state.order[state.turnIdx] ?? null; }
+function unitAt(x, y) { return state.units.find((u) => alive(u) && u.x === x && u.y === y) ?? null; }
+function foesOf(unit) { return state.units.filter((u) => alive(u) && u.side !== unit.side); }
+function friendsOf(unit) { return state.units.filter((u) => alive(u) && u.side === unit.side && u !== unit); }
+
+function say(text) {
+  state.log.unshift(text);
+  state.log = state.log.slice(0, 5);
+  document.getElementById('status').textContent = text;
+}
+function floatText(x, y, text, color) {
+  state.floats.push({ x, y, text, color, until: performance.now() + 1100 });
+}
+
+// ---------- movement & range ----------
+function computeReach(unit) {
+  const seen = new Map();
+  seen.set(tileKey(unit.x, unit.y), { cost: 0, prev: null });
+  const queue = [[unit.x, unit.y, 0]];
+  while (queue.length > 0) {
+    const [x, y, cost] = queue.shift();
+    for (const [dx, dy] of DIRS) {
+      const nx = x + dx, ny = y + dy;
+      if (!inBoard(nx, ny)) continue;
+      const t = terrainAt(nx, ny);
+      if (t.solid) continue;
+      if (unitAt(nx, ny)) continue;               // units block passage and landing
+      const next = cost + t.move;
+      if (next > unit.mov) continue;
+      const key = tileKey(nx, ny);
+      if (!seen.has(key) || next < seen.get(key).cost) {
+        seen.set(key, { cost: next, prev: tileKey(x, y) });
+        queue.push([nx, ny, next]);
+      }
+    }
+  }
+  return seen;
+}
+function pathTo(reach, x, y) {
+  const path = [];
+  let key = tileKey(x, y);
+  while (key !== null && key !== undefined) {
+    path.unshift({ x: key % COLS, y: Math.floor(key / COLS) });
+    key = reach.get(key)?.prev;
+  }
+  return path;
+}
+function inBand(unit, x, y) {
+  const d = manhattan(unit.x, unit.y, x, y);
+  return d >= unit.rngMin && d <= unit.rngMax;
+}
+function attackTargets(unit) { return foesOf(unit).filter((f) => inBand(unit, f.x, f.y)); }
+function healTargets(unit) { return friendsOf(unit).filter((f) => manhattan(unit.x, unit.y, f.x, f.y) <= 2); }
+
+// ---------- combat ----------
+function forecast(attacker, defender) {
+  const atkBonus = terrainAt(attacker.x, attacker.y).atk + (attacker === activeUnit() ? state.buff : 0);
+  let defBonus = terrainAt(defender.x, defender.y).def;
+  if (attacker === activeUnit() && state.buffIgnoresCover) defBonus = 0;
+  let atk = attacker.atk + atkBonus;
+  if (attacker.id === 'warlord' && attacker.hp <= attacker.maxHp / 2) atk += 2;   // Gorath enrages
+  const dealt = Math.max(1, atk - (defender.def + defBonus));
+  let counter = 0;
+  if (defender.hp - dealt > 0 && inBand(defender, attacker.x, attacker.y)) {
+    let catk = defender.atk + terrainAt(defender.x, defender.y).atk;
+    if (defender.id === 'warlord' && defender.hp - dealt <= defender.maxHp / 2) catk += 2;
+    counter = Math.max(1, catk - (attacker.def + terrainAt(attacker.x, attacker.y).def));
+  }
+  return { dealt, counter };
+}
+function dealDamage(target, amount, label) {
+  target.hp = Math.max(0, target.hp - amount);
+  floatText(target.x, target.y, `-${amount}`, '#ffb199');
+  if (!alive(target)) { say(`${target.name} the ${target.cls} falls.`); floatText(target.x, target.y, 'DOWN', '#ff6b57'); }
+  else if (label) say(label);
+}
+function resolveAttack(attacker, defender) {
+  const { dealt, counter } = forecast(attacker, defender);
+  state.buff = 0; state.buffIgnoresCover = false;
+  dealDamage(defender, dealt, `${attacker.name} hits ${defender.name} for ${dealt}.`);
+  if (alive(defender) && counter > 0) {
+    dealDamage(attacker, counter, `${defender.name} counters for ${counter}.`);
+  }
+}
+function healUnit(target, amount) {
+  const healed = Math.min(amount, target.maxHp - target.hp);
+  target.hp += healed;
+  floatText(target.x, target.y, `+${healed}`, '#9fe8a9');
+  say(`Mira mends ${target.name} for ${healed}.`);
+}
+
+// ---------- turn flow ----------
+function buildOrder() {
+  return state.units.filter(alive).sort((a, b) => (b.spd - a.spd) || (a.side === b.side ? a.id.localeCompare(b.id) : a.side === 'watch' ? -1 : 1));
+}
+function startBattle() {
+  state.screen = 'battle';
+  state.round = 1;
+  beginRound();
+}
+function beginRound() {
+  // Lava vents burn anyone standing next to them as the round opens.
+  for (const u of state.units.filter(alive)) {
+    const nearVent = DIRS.some(([dx, dy]) => inBoard(u.x + dx, u.y + dy) && MAP[u.y + dy][u.x + dx] === 'v');
+    if (nearVent) { u.hp = Math.max(0, u.hp - 2); floatText(u.x, u.y, '-2 vent', '#ff9d5c'); }
+  }
+  for (const id of Object.keys(state.abilityCd)) state.abilityCd[id] = Math.max(0, state.abilityCd[id] - 1);
+  state.order = buildOrder();
+  state.turnIdx = 0;
+  if (checkEnd()) return;
+  say(`Round ${state.round}. The vents hiss.`);
+  beginActivation();
+}
+function beginActivation() {
+  const unit = activeUnit();
+  if (!unit) { state.round += 1; beginRound(); return; }
+  state.phase = 'move';
+  state.moved = false;
+  state.buff = 0; state.buffIgnoresCover = false; state.buffUsed = false;
+  state.reach = computeReach(unit);
+  state.cursor = { x: unit.x, y: unit.y };
+  if (unit.side === 'horde') {
+    state.phase = 'busy';
+    setTimeout(() => { aiAct(unit); if (!checkEnd()) endActivation(); }, 520);
+  }
+}
+function endActivation() {
+  state.turnIdx += 1;
+  while (state.turnIdx < state.order.length && !alive(state.order[state.turnIdx])) state.turnIdx += 1;
+  if (state.turnIdx >= state.order.length) { state.round += 1; beginRound(); return; }
+  beginActivation();
+}
+function checkEnd() {
+  const watch = state.units.some((u) => u.side === 'watch' && alive(u));
+  const horde = state.units.some((u) => u.side === 'horde' && alive(u));
+  if (watch && horde) return false;
+  state.screen = horde ? 'defeat' : 'victory';
+  state.phase = 'over';
+  say(horde ? 'The pass is lost.' : 'Victory! The Cinder Horde breaks.');
+  return true;
+}
+
+// ---------- abilities ----------
+function abilityReady(unit) {
+  if (unit.id === 'warden') return !state.windUsed;
+  if (unit.id === 'lancer' || unit.id === 'arbalist') return !state.buffUsed;
+  return (state.abilityCd[unit.id] ?? 0) <= 0;
+}
+function useAbility(unit, tx, ty) {
+  if (unit.id === 'warden') {          // free, once per battle
+    state.windUsed = true;
+    unit.hp = Math.min(unit.maxHp, unit.hp + 8);
+    floatText(unit.x, unit.y, '+8', '#9fe8a9');
+    say('Sella takes a second wind (+8 HP).');
+    return false;                       // does not spend the action
+  }
+  if (unit.id === 'lancer') { state.buff = 3; state.buffIgnoresCover = true; state.buffUsed = true; say('Odo levels his spear — Skewer ready.'); return false; }
+  if (unit.id === 'arbalist') { state.buff = 4; state.buffUsed = true; say('Pell takes aim — Aimed Shot ready.'); return false; }
+  if (unit.id === 'pyro') {             // spends the action
+    state.abilityCd.pyro = 3;
+    for (const u of state.units.filter(alive)) {
+      if (manhattan(u.x, u.y, tx, ty) <= 1 && u !== unit) dealDamage(u, 5);
+    }
+    floatText(tx, ty, 'BURST', '#ffb199');
+    say('Vess looses a cinder burst!');
+    return true;
+  }
+  if (unit.id === 'cleric') {           // spends the action
+    state.abilityCd.cleric = 3;
+    for (const f of friendsOf(unit)) if (manhattan(unit.x, unit.y, f.x, f.y) <= 2) healUnit(f, 6);
+    return true;
+  }
+  return false;
+}
+
+// ---------- enemy AI ----------
+function aiAct(unit) {
+  let targets = attackTargets(unit);
+  if (targets.length === 0) {
+    const reach = computeReach(unit);
+    let best = null;
+    for (const key of reach.keys()) {
+      const x = key % COLS, y = Math.floor(key / COLS);
+      const foes = foesOf(unit);
+      const nearest = Math.min(...foes.map((f) => manhattan(x, y, f.x, f.y)));
+      const canHit = foes.some((f) => { const d = manhattan(x, y, f.x, f.y); return d >= unit.rngMin && d <= unit.rngMax; });
+      const score = nearest * 10 - (canHit ? 100 : 0) - terrainAt(x, y).def * 2 - terrainAt(x, y).atk + rng() * 2;
+      if (!best || score < best.score) best = { x, y, score };
+    }
+    if (best) {
+      const path = pathTo(reach, best.x, best.y);
+      animateMove(unit, path, () => {});
+      unit.x = best.x; unit.y = best.y;
+    }
+    targets = attackTargets(unit);
+  }
+  if (targets.length > 0) {
+    targets.sort((a, b) => a.hp - b.hp);
+    resolveAttack(unit, targets[0]);
+  }
+}
+
+// ---------- movement animation ----------
+const tweens = [];
+function animateMove(unit, path, done) {
+  if (path.length <= 1) { done(); return; }
+  tweens.push({ unit, path: path.slice(1), done });
+}
+function stepTweens(dt) {
+  for (let i = tweens.length - 1; i >= 0; i -= 1) {
+    const tw = tweens[i];
+    const target = tw.path[0];
+    const cx = tw.unit.rx ?? tw.unit.x, cy = tw.unit.ry ?? tw.unit.y;
+    const dx = target.x - cx, dy = target.y - cy;
+    const dist = Math.hypot(dx, dy);
+    const step = dt * 9;
+    if (dist <= step) {
+      tw.unit.rx = target.x; tw.unit.ry = target.y;
+      tw.path.shift();
+      if (tw.path.length === 0) { tweens.splice(i, 1); tw.done(); }
+    } else {
+      tw.unit.rx = cx + (dx / dist) * step;
+      tw.unit.ry = cy + (dy / dist) * step;
+    }
+  }
+}
+
+// ---------- rendering ----------
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const TILE_FILL = { '.': '#3a2f26', 's': '#46532c', 'b': '#5d4a6b', 'o': '#14151c', 'v': '#571f08' };
+
+function tileRect(x, y) { return [OX + x * CELL, OY + y * CELL, CELL, CELL]; }
+function drawBoard() {
+  for (let y = 0; y < ROWS; y += 1) {
+    for (let x = 0; x < COLS; x += 1) {
+      const [px, py] = tileRect(x, y);
+      ctx.fillStyle = TILE_FILL[MAP[y][x]];
+      ctx.fillRect(px, py, CELL, CELL);
+      ctx.strokeStyle = 'rgba(0,0,0,0.35)';
+      ctx.strokeRect(px + 0.5, py + 0.5, CELL - 1, CELL - 1);
+      if (MAP[y][x] === 'b') { ctx.fillStyle = 'rgba(255,255,255,0.16)'; ctx.beginPath(); ctx.moveTo(px + 14, py + 50); ctx.lineTo(px + 36, py + 22); ctx.lineTo(px + 58, py + 50); ctx.closePath(); ctx.fill(); }
+      if (MAP[y][x] === 's') { ctx.strokeStyle = 'rgba(190,220,120,0.5)'; for (let b = 0; b < 3; b += 1) { const bx = px + 16 + b * 18; ctx.beginPath(); ctx.moveTo(bx, py + 54); ctx.quadraticCurveTo(bx + 4, py + 34, bx + 9, py + 24); ctx.stroke(); } }
+      if (MAP[y][x] === 'o') { ctx.fillStyle = '#23232e'; ctx.beginPath(); ctx.moveTo(px + 36, py + 8); ctx.lineTo(px + 58, py + 62); ctx.lineTo(px + 14, py + 62); ctx.closePath(); ctx.fill(); ctx.fillStyle = 'rgba(160,140,255,0.35)'; ctx.beginPath(); ctx.moveTo(px + 36, py + 8); ctx.lineTo(px + 46, py + 40); ctx.lineTo(px + 36, py + 62); ctx.closePath(); ctx.fill(); }
+      if (MAP[y][x] === 'v') { ctx.fillStyle = '#e8490f'; ctx.beginPath(); ctx.ellipse(px + 36, py + 40, 20, 12, 0, 0, Math.PI * 2); ctx.fill(); ctx.fillStyle = '#ffb347'; ctx.beginPath(); ctx.ellipse(px + 36, py + 40, 10, 6, 0, 0, Math.PI * 2); ctx.fill(); }
+    }
+  }
+}
+function drawHighlights() {
+  const unit = activeUnit();
+  if (state.screen !== 'battle' || !unit || unit.side !== 'watch' || tweens.length > 0) return;
+  if (state.phase === 'move') {
+    ctx.fillStyle = 'rgba(80,160,255,0.30)';
+    for (const key of state.reach.keys()) {
+      const [px, py] = tileRect(key % COLS, Math.floor(key / COLS));
+      ctx.fillRect(px + 2, py + 2, CELL - 4, CELL - 4);
+    }
+  }
+  if (state.phase === 'act') {
+    ctx.fillStyle = 'rgba(255,70,50,0.38)';
+    for (const t of attackTargets(unit)) { const [px, py] = tileRect(t.x, t.y); ctx.fillRect(px + 2, py + 2, CELL - 4, CELL - 4); }
+    if (unit.id === 'cleric') {
+      ctx.fillStyle = 'rgba(90,230,130,0.35)';
+      for (const t of healTargets(unit)) { const [px, py] = tileRect(t.x, t.y); ctx.fillRect(px + 2, py + 2, CELL - 4, CELL - 4); }
+    }
+    if (unit.id === 'pyro' && abilityReady(unit)) {
+      ctx.fillStyle = 'rgba(255,150,40,0.30)';
+      for (let y = 0; y < ROWS; y += 1) for (let x = 0; x < COLS; x += 1) if (inBand(unit, x, y)) { const [px, py] = tileRect(x, y); ctx.fillRect(px + 2, py + 2, CELL - 4, CELL - 4); }
+    }
+  }
+  // active unit ring + keyboard cursor
+  const [ax, ay] = tileRect(unit.x, unit.y);
+  ctx.strokeStyle = '#ffd34d'; ctx.lineWidth = 3; ctx.strokeRect(ax + 2, ay + 2, CELL - 4, CELL - 4); ctx.lineWidth = 1;
+  const [cx, cy] = tileRect(state.cursor.x, state.cursor.y);
+  ctx.strokeStyle = 'rgba(255,255,255,0.75)'; ctx.strokeRect(cx + 6, cy + 6, CELL - 12, CELL - 12);
+}
+function drawUnit(u) {
+  const rx = u.rx ?? u.x, ry = u.ry ?? u.y;
+  const px = OX + rx * CELL + CELL / 2, py = OY + ry * CELL + CELL / 2;
+  ctx.beginPath(); ctx.arc(px, py, 26, 0, Math.PI * 2);
+  ctx.fillStyle = u.side === 'watch' ? '#c9922e' : '#8e2f35';
+  ctx.fill();
+  ctx.lineWidth = 3; ctx.strokeStyle = u.side === 'watch' ? '#ffe1a1' : '#ff9d9d'; ctx.stroke(); ctx.lineWidth = 1;
+  ctx.fillStyle = '#17120e';
+  ctx.beginPath(); ctx.arc(px, py, 19, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#f5ead6'; ctx.font = 'bold 17px system-ui, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(u.mono, px, py + 1);
+  // HP bar
+  const w = 48, frac = Math.max(0, u.hp / u.maxHp);
+  ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillRect(px - w / 2, py + 29, w, 7);
+  ctx.fillStyle = frac > 0.5 ? '#7dd069' : frac > 0.25 ? '#e8b93e' : '#e8490f';
+  ctx.fillRect(px - w / 2 + 1, py + 30, (w - 2) * frac, 5);
+  ctx.fillStyle = '#fff'; ctx.font = '10px system-ui, sans-serif';
+  ctx.fillText(`${u.hp}`, px, py - 33);
+}
+function drawHeader() {
+  ctx.fillStyle = '#241a12'; ctx.fillRect(0, 0, 1280, 104);
+  ctx.fillStyle = '#ffb347'; ctx.font = 'bold 30px system-ui, sans-serif'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  ctx.fillText('EMBERWATCH', 24, 36);
+  ctx.fillStyle = '#d8c9ae'; ctx.font = '15px system-ui, sans-serif';
+  ctx.fillText('Cinder Pass — hold the pass against the Cinder Horde', 24, 68);
+  ctx.fillStyle = '#f5ead6'; ctx.font = 'bold 20px system-ui, sans-serif'; ctx.textAlign = 'right';
+  ctx.fillText(state.screen === 'battle' ? `Round ${state.round}` : '', 1256, 30);
+  ctx.font = '13px system-ui, sans-serif'; ctx.fillStyle = '#b8a888';
+  ctx.fillText(state.screen === 'battle' ? phaseText() : '', 1256, 58);
+  // initiative strip
+  if (state.screen === 'battle') {
+    let x = 470;
+    ctx.font = '12px system-ui, sans-serif'; ctx.textAlign = 'left'; ctx.fillStyle = '#b8a888';
+    ctx.fillText('TURN ORDER', 470, 16);
+    state.order.forEach((u, i) => {
+      const cxp = x + 18, cyp = 58;
+      ctx.beginPath(); ctx.arc(cxp, cyp, 17, 0, Math.PI * 2);
+      ctx.fillStyle = !alive(u) ? '#3a3a3a' : u.side === 'watch' ? '#c9922e' : '#8e2f35';
+      ctx.fill();
+      if (i === state.turnIdx && alive(u)) { ctx.lineWidth = 3; ctx.strokeStyle = '#ffd34d'; ctx.stroke(); ctx.lineWidth = 1; }
+      ctx.fillStyle = alive(u) ? '#fff' : '#777'; ctx.font = 'bold 11px system-ui, sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText(u.mono, cxp, cyp + 1);
+      x += 42;
+    });
+  }
+}
+function phaseText() {
+  const u = activeUnit();
+  if (!u) return '';
+  if (state.phase === 'busy') return 'Enemy is acting…';
+  if (u.side !== 'watch') return '';
+  return state.phase === 'move' ? `${u.name} (${u.cls}) — choose a tile to move` : `${u.name} (${u.cls}) — attack, heal, ability, or Wait`;
+}
+const BUTTONS = [
+  { id: 'ability', label: 'Ability', x: PANEL_X + 16, y: 560, w: 148, h: 46 },
+  { id: 'wait', label: 'Wait', x: PANEL_X + 180, y: 560, w: 120, h: 46 },
+  { id: 'restart', label: 'Restart', x: PANEL_X + 316, y: 560, w: 148, h: 46 },
+];
+function abilityLabel() {
+  const u = activeUnit();
+  if (!u || u.side !== 'watch') return 'Ability';
+  return `${u.ability}${abilityReady(u) ? '' : ' ✕'}`;
+}
+function drawPanel() {
+  ctx.fillStyle = '#201812'; ctx.fillRect(PANEL_X, 124, 488, 576);
+  ctx.strokeStyle = '#4a3826'; ctx.strokeRect(PANEL_X + 0.5, 124.5, 487, 575);
+  const u = activeUnit();
+  ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  if (state.screen === 'battle' && u) {
+    ctx.fillStyle = u.side === 'watch' ? '#ffd34d' : '#ff9d9d';
+    ctx.font = 'bold 24px system-ui, sans-serif';
+    ctx.fillText(`${u.name} — ${u.cls}`, PANEL_X + 20, 156);
+    ctx.fillStyle = '#f5ead6'; ctx.font = '16px system-ui, sans-serif';
+    ctx.fillText(`HP ${u.hp}/${u.maxHp}   ATK ${u.atk}   DEF ${u.def}`, PANEL_X + 20, 192);
+    ctx.fillText(`MOV ${u.mov}   RNG ${u.rngMin === u.rngMax ? u.rngMin : `${u.rngMin}–${u.rngMax}`}   SPD ${u.spd}`, PANEL_X + 20, 220);
+    ctx.fillStyle = '#b8a888'; ctx.font = '14px system-ui, sans-serif';
+    wrapText(`${u.ability}: ${u.abilityNote}`, PANEL_X + 20, 252, 448, 19);
+    if (u.id === 'warlord') wrapText('Enrage: +2 ATK at half HP or less.', PANEL_X + 20, 300, 448, 19);
+  }
+  drawForecast();
+  // log
+  ctx.fillStyle = '#8f7f66'; ctx.font = 'bold 13px system-ui, sans-serif';
+  ctx.fillText('FIELD LOG', PANEL_X + 20, 356);
+  ctx.font = '14px system-ui, sans-serif'; ctx.fillStyle = '#d8c9ae';
+  state.log.forEach((line, i) => wrapText(line, PANEL_X + 20, 382 + i * 24, 448, 18));
+  // buttons
+  for (const b of BUTTONS) {
+    const enabled = state.screen === 'battle' && (b.id === 'restart' || (activeUnit()?.side === 'watch' && state.phase !== 'busy' && tweens.length === 0 && (b.id !== 'ability' || true)));
+    ctx.fillStyle = enabled ? '#4a3220' : '#2c2119';
+    ctx.fillRect(b.x, b.y, b.w, b.h);
+    ctx.strokeStyle = '#8a6a45'; ctx.strokeRect(b.x + 0.5, b.y + 0.5, b.w - 1, b.h - 1);
+    ctx.fillStyle = enabled ? '#ffd34d' : '#6f6152';
+    ctx.font = 'bold 16px system-ui, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText(b.id === 'ability' ? abilityLabel() : b.label, b.x + b.w / 2, b.y + b.h / 2 + 1);
+    ctx.textAlign = 'left';
+  }
+  ctx.fillStyle = '#8f7f66'; ctx.font = '13px system-ui, sans-serif';
+  wrapText('Move: click a blue tile. Act: click a red enemy (Mira: green ally heals). Basalt raises ATK, scrub gives cover, vents burn neighbours each round.', PANEL_X + 20, 636, 448, 18);
+}
+function drawForecast() {
+  const u = activeUnit();
+  if (state.screen !== 'battle' || !u || u.side !== 'watch' || state.phase !== 'act' || !state.hover) return;
+  const target = unitAt(state.hover.x, state.hover.y);
+  if (!target) return;
+  ctx.fillStyle = '#2b1f16'; ctx.fillRect(PANEL_X + 16, 452, 456, 92);
+  ctx.strokeStyle = '#8a6a45'; ctx.strokeRect(PANEL_X + 16.5, 452.5, 455, 91);
+  ctx.fillStyle = '#f5ead6'; ctx.font = 'bold 15px system-ui, sans-serif'; ctx.textAlign = 'left';
+  if (target.side !== u.side && inBand(u, target.x, target.y)) {
+    const f = forecast(u, target);
+    ctx.fillText(`Forecast vs ${target.name} (${target.cls})`, PANEL_X + 28, 474);
+    ctx.font = '15px system-ui, sans-serif';
+    ctx.fillText(`Damage dealt: ${f.dealt}   →   ${target.name} HP ${target.hp} → ${Math.max(0, target.hp - f.dealt)}`, PANEL_X + 28, 500);
+    ctx.fillText(f.counter > 0 ? `Counterattack: ${f.counter} to ${u.name}` : 'No counterattack.', PANEL_X + 28, 524);
+  } else if (target.side === u.side && u.id === 'cleric') {
+    ctx.fillText(`Heal ${target.name}`, PANEL_X + 28, 474);
+    ctx.font = '15px system-ui, sans-serif';
+    ctx.fillText(`Restores 10 HP → ${Math.min(target.maxHp, target.hp + 10)}/${target.maxHp}`, PANEL_X + 28, 500);
+  } else {
+    ctx.fillText(`${target.name} — ${target.cls}`, PANEL_X + 28, 474);
+    ctx.font = '15px system-ui, sans-serif';
+    ctx.fillText(`HP ${target.hp}/${target.maxHp} · ATK ${target.atk} · DEF ${target.def}`, PANEL_X + 28, 500);
+  }
+}
+function wrapText(text, x, y, maxWidth, lineHeight) {
+  const words = text.split(' ');
+  let line = '', yy = y;
+  for (const word of words) {
+    const trial = line ? `${line} ${word}` : word;
+    if (ctx.measureText(trial).width > maxWidth && line) { ctx.fillText(line, x, yy); line = word; yy += lineHeight; }
+    else line = trial;
+  }
+  if (line) ctx.fillText(line, x, yy);
+}
+function drawOverlay() {
+  if (state.screen === 'battle') return;
+  ctx.fillStyle = 'rgba(10,6,4,0.72)'; ctx.fillRect(0, 0, 1280, 800);
+  ctx.textAlign = 'center';
+  if (state.screen === 'title') {
+    ctx.fillStyle = '#ffb347'; ctx.font = 'bold 54px system-ui, sans-serif';
+    ctx.fillText('EMBERWATCH', 640, 250);
+    ctx.fillStyle = '#f5ead6'; ctx.font = '24px system-ui, sans-serif';
+    ctx.fillText('Cinder Pass', 640, 296);
+    ctx.font = '17px system-ui, sans-serif'; ctx.fillStyle = '#d8c9ae';
+    ctx.fillText('A turn-based tactics stand-off in a volcanic pass.', 640, 356);
+    ctx.fillText('Five wardens. Six of the Horde. Units act fastest-first — watch the turn order.', 640, 388);
+    ctx.fillText('Basalt high ground raises attack · cinder scrub gives cover · lava vents burn neighbours.', 640, 420);
+    ctx.fillStyle = '#ffd34d'; ctx.font = 'bold 20px system-ui, sans-serif';
+    ctx.fillText('Click anywhere to begin', 640, 486);
+  } else {
+    const win = state.screen === 'victory';
+    ctx.fillStyle = win ? '#ffd34d' : '#ff6b57'; ctx.font = 'bold 52px system-ui, sans-serif';
+    ctx.fillText(win ? 'VICTORY' : 'THE PASS FALLS', 640, 300);
+    ctx.fillStyle = '#f5ead6'; ctx.font = '19px system-ui, sans-serif';
+    const standing = state.units.filter((u) => u.side === 'watch' && alive(u)).length;
+    ctx.fillText(win ? `The Cinder Horde breaks. ${standing} of 5 wardens still stand after ${state.round} rounds.` : `The Horde overruns the pass on round ${state.round}.`, 640, 356);
+    ctx.fillStyle = '#ffd34d'; ctx.font = 'bold 20px system-ui, sans-serif';
+    ctx.fillText('Click anywhere to play again', 640, 430);
+  }
+  ctx.textAlign = 'left';
+}
+function draw(now) {
+  ctx.fillStyle = '#17120e'; ctx.fillRect(0, 0, 1280, 800);
+  drawHeader();
+  drawBoard();
+  drawHighlights();
+  for (const u of state.units) if (alive(u)) drawUnit(u);
+  // floating texts
+  state.floats = state.floats.filter((f) => f.until > now);
+  ctx.font = 'bold 16px system-ui, sans-serif'; ctx.textAlign = 'center';
+  for (const f of state.floats) {
+    const px = OX + f.x * CELL + CELL / 2, py = OY + f.y * CELL + 14 - (f.until - now) / 60;
+    ctx.fillStyle = f.color; ctx.fillText(f.text, px, py);
+  }
+  ctx.textAlign = 'left';
+  drawPanel();
+  drawOverlay();
+}
+
+// ---------- input ----------
+function tileFromEvent(e) {
+  const rect = canvas.getBoundingClientRect();
+  const sx = canvas.width / rect.width, sy = canvas.height / rect.height;
+  const px = (e.clientX - rect.left) * sx, py = (e.clientY - rect.top) * sy;
+  const x = Math.floor((px - OX) / CELL), y = Math.floor((py - OY) / CELL);
+  return { px, py, x, y, onBoard: inBoard(x, y) };
+}
+function playerBusy() { return state.screen !== 'battle' || state.phase === 'busy' || tweens.length > 0 || activeUnit()?.side !== 'watch'; }
+
+function handleTile(x, y) {
+  const unit = activeUnit();
+  if (playerBusy() || !unit) return;
+  state.cursor = { x, y };
+  if (state.phase === 'move') {
+    if (x === unit.x && y === unit.y) { state.phase = 'act'; return; }
+    if (state.reach.has(tileKey(x, y))) {
+      const path = pathTo(state.reach, x, y);
+      state.phase = 'busy';
+      animateMove(unit, path, () => { state.phase = 'act'; });
+      unit.x = x; unit.y = y;
+      state.moved = true;
+    }
+    return;
+  }
+  if (state.phase === 'act') {
+    const target = unitAt(x, y);
+    if (unit.id === 'pyro' && abilityReady(unit) && inBand(unit, x, y) && pyroArmed) {
+      pyroArmed = false;
+      if (useAbility(unit, x, y)) { if (!checkEnd()) endActivation(); }
+      return;
+    }
+    if (target && target.side !== unit.side && inBand(unit, target.x, target.y)) {
+      resolveAttack(unit, target);
+      if (!checkEnd()) endActivation();
+      return;
+    }
+    if (target && unit.id === 'cleric' && target.side === unit.side && manhattan(unit.x, unit.y, target.x, target.y) <= 2) {
+      healUnit(target, 10);
+      endActivation();
+    }
+  }
+}
+let pyroArmed = false;
+function handleButton(id) {
+  const unit = activeUnit();
+  if (id === 'restart') { location.href = location.pathname; return; }
+  if (playerBusy() || !unit) return;
+  if (id === 'wait') { pyroArmed = false; endActivation(); return; }
+  if (id === 'ability') {
+    if (!abilityReady(unit)) { say(`${unit.ability} is not ready.`); return; }
+    if (unit.id === 'pyro') { pyroArmed = true; state.phase = 'act'; say('Choose a tile within 2 for the cinder burst.'); return; }
+    const spends = useAbility(unit);
+    if (spends && !checkEnd()) endActivation();
+  }
+}
+canvas.addEventListener('pointermove', (e) => {
+  const t = tileFromEvent(e);
+  state.hover = t.onBoard ? { x: t.x, y: t.y } : null;
+  if (t.onBoard) state.cursor = { x: t.x, y: t.y };
+});
+canvas.addEventListener('click', (e) => {
+  if (state.screen === 'title') { startBattle(); return; }
+  if (state.screen === 'victory' || state.screen === 'defeat') { location.href = location.pathname; return; }
+  const t = tileFromEvent(e);
+  for (const b of BUTTONS) {
+    if (t.px >= b.x && t.px <= b.x + b.w && t.py >= b.y && t.py <= b.y + b.h) { handleButton(b.id); return; }
+  }
+  if (t.onBoard) handleTile(t.x, t.y);
+});
+window.addEventListener('keydown', (e) => {
+  if (state.screen === 'title') { startBattle(); return; }
+  const moves = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1], a: [-1, 0], d: [1, 0], w: [0, -1], s: [0, 1] };
+  if (moves[e.key]) {
+    state.cursor.x = Math.min(COLS - 1, Math.max(0, state.cursor.x + moves[e.key][0]));
+    state.cursor.y = Math.min(ROWS - 1, Math.max(0, state.cursor.y + moves[e.key][1]));
+    state.hover = { ...state.cursor };
+    e.preventDefault();
+  } else if (e.key === 'Enter' || e.key === ' ') { handleTile(state.cursor.x, state.cursor.y); e.preventDefault(); }
+  else if (e.key === 'Escape') { pyroArmed = false; }
+});
+
+// ---------- screenshot staging (?shot=start|play|end&seed=1) ----------
+function stageShot(name) {
+  if (name === 'play') {
+    state.screen = 'battle';
+    const by = (id) => state.units.find((u) => u.id === id);
+    const place = (id, x, y, hp) => { const u = by(id); u.x = x; u.y = y; u.rx = x; u.ry = y; if (hp !== undefined) u.hp = hp; };
+    place('warden', 4, 3, 19); place('lancer', 5, 5); place('arbalist', 3, 2); place('pyro', 2, 5, 11); place('cleric', 2, 3);
+    place('imp1', 0, 0, 0);                       // already fallen
+    place('imp2', 6, 3, 7); place('spitter', 6, 2, 10); place('hexer', 5, 1, 9); place('warlord', 8, 5, 26); place('brute', 7, 4, 21);
+    state.round = 3;
+    state.order = buildOrder();
+    state.turnIdx = state.order.findIndex((u) => u.id === 'arbalist');
+    state.phase = 'act';
+    state.reach = computeReach(activeUnit());
+    state.hover = { x: 6, y: 2 };
+    state.cursor = { x: 6, y: 2 };
+    state.log = ['Odo hits Ash Imp for 9.', 'Vess looses a cinder burst!', 'Round 3. The vents hiss.'];
+  } else if (name === 'end') {
+    state.screen = 'victory';
+    state.phase = 'over';
+    state.round = 6;
+    const by = (id) => state.units.find((u) => u.id === id);
+    for (const e of ['imp1', 'imp2', 'spitter', 'hexer', 'warlord', 'brute']) by(e).hp = 0;
+    const place = (id, x, y, hp) => { const u = by(id); u.x = x; u.y = y; u.rx = x; u.ry = y; u.hp = hp; };
+    place('warden', 6, 3, 9); place('arbalist', 5, 2, 12); place('pyro', 4, 5, 6); place('cleric', 5, 4, 15);
+    by('lancer').hp = 0;
+    state.order = buildOrder();
+    state.log = ['Victory! The Cinder Horde breaks.'];
+  } else {
+    state.screen = 'title';
+  }
+}
+
+// ---------- main loop ----------
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  stepTweens(dt);
+  draw(now);
+  requestAnimationFrame(frame);
+}
+if (params.get('shot')) stageShot(params.get('shot'));
+requestAnimationFrame(frame);
