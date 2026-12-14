@@ -83,9 +83,6 @@ function roster() {
     { id: 'brute', side: 'horde', name: 'Magma Brute', cls: 'Brute', mono: 'Br', x: 8, y: 4, hp: 30, maxHp: 30, mov: 3, rngMin: 1, rngMax: 1, atk: 11, def: 4, spd: 3 },
   ];
 }
-</script>
-</body>
-</html>
 
 // ---------- game state ----------
 const params = new URLSearchParams(location.search);
@@ -693,3 +690,6 @@ function frame(now) {
 }
 if (params.get('shot')) stageShot(params.get('shot'));
 requestAnimationFrame(frame);
+</script>
+</body>
+</html>
